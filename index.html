@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Metal Bricks: A Teazle-inspired Puzzle</title>
+<style>
+  :root {
+    --bg: #0e0f12; --grid: #1c1f26; --wall: #3c4454;
+    --brick: #9aa4b3; --brick-edge: #c6ccd6; --target: #3fbf7f;
+    --pit: #202225; --crusher: #b33939; --magnet: #3f6dbf;
+    --cursor: #ffd166; --text: #e9edf4; --muted: #a9b1bf;
+  }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, "Helvetica Neue", Arial; }
+  #wrap { max-width: 900px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 24px; margin: 8px 0 4px; }
+  #hud { display:flex; gap:16px; align-items:center; flex-wrap:wrap; margin-bottom: 12px; }
+  .pill { background:#15171c; border:1px solid #2a2e37; padding:6px 10px; border-radius:9px; font-size: 13px; }
+  #canvas { background: var(--grid); border:1px solid #2a2e37; border-radius: 8px; display:block; margin: 0 auto; image-rendering: crisp-edges; }
+  #help { margin-top: 10px; color: var(--muted); font-size: 13px; }
+  #btnRow { display:flex; gap:10px; margin-top: 8px; }
+  button { background:#1a1d24; color:var(--text); border:1px solid #2a2e37; border-radius:8px; padding:8px 12px; cursor:pointer; }
+  button:hover { border-color:#3a4150; }
+  .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background:#111318; border:1px solid #2a2e37; color: var(--text);
+           padding:8px 12px; border-radius: 8px; font-size: 13px; opacity:0; transition: opacity .2s; pointer-events:none; }
+  .toast.show { opacity: .95; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <h1>Metal Bricks</h1>
+  <div id="hud">
+    <div class="pill">Level <span id="levelIdx">1</span>/<span id="levelCount">?</span></div>
+    <div class="pill">Moves <span id="moves">0</span>/<span id="moveCap">∞</span></div>
+    <div class="pill">Time <span id="time">0.0</span>s</div>
+    <div class="pill">Magnets <span id="magOn">OFF</span> <span id="cooldown"></span></div>
+    <div class="pill">Goal: Place all bricks on targets</div>
+  </div>
+  <canvas id="canvas" width="640" height="640"></canvas>
+  <div id="btnRow">
+    <button id="prevBtn">Prev</button>
+    <button id="nextBtn">Next</button>
+    <button id="restartBtn">Restart (R)</button>
+  </div>
+  <div id="help">
+    Controls: Arrows to move cursor, Space to push a brick, M to toggle magnets, R to restart. Bricks slide until blocked. Crushers cycle—don’t get bricks under them when they drop. Pits destroy bricks. Put all bricks on green targets.
+  </div>
+</div>
+<div id="toast" class="toast"></div>
+<script>
+(() => {
+  const TILE = 32;
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const HUD = {
+    levelIdx: document.getElementById('levelIdx'),
+    levelCount: document.getElementById('levelCount'),
+    moves: document.getElementById('moves'),
+    moveCap: document.getElementById('moveCap'),
+    time: document.getElementById('time'),
+    magOn: document.getElementById('magOn'),
+    cooldown: document.getElementById('cooldown'),
+  };
+  const toastEl = document.getElementById('toast');
+
+  function toast(msg, ms=1200) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastEl._t);
+    toastEl._t = setTimeout(() => toastEl.classList.remove('show'), ms);
+  }
+
+  const K = { W:87,A:65,S:83,D:68,Up:38,Down:40,Left:37,Right:39,Space:32,M:77,R:82 };
+  const COLORS = {
+    wall: getCSS('--wall'),
+    brick: getCSS('--brick'),
+    brickEdge: getCSS('--brick-edge'),
+    target: getCSS('--target'),
+    pit: getCSS('--pit'),
+    crusher: getCSS('--crusher'),
+    magnet: getCSS('--magnet'),
+    cursor: getCSS('--cursor'),
+    grid: getCSS('--grid'),
+  };
+  function getCSS(varName){ return getComputedStyle(document.documentElement).getPropertyValue(varName).trim(); }
+
+  // Tile types
+  const T = { EMPTY:0, WALL:1, TARGET:2, PIT:3, MAGNET:4, CRUSHER:5 };
+  const DIRS = [{x:0,y:-1},{x:1,y:0},{x:0,y:1},{x:-1,y:0}]; // Up,Right,Down,Left
+
+  // Level format:
+  // grid: 2D array of T
+  // bricks: [{x,y}]
+  // magnets: [{x,y,dir}] dir: 0 up,1 right,2 down,3 left
+  // crushers: [{x,y,period,phase,downTicks}] descending pattern
+  // cursor: {x,y}
+  // moveCap: number or null
+  const LEVELS = [
+    // Level 1: Intro to sliding & targets
+    {
+      name:"Intro",
+      moveCap:null,
+      grid: [
+        "############",
+        "#..........#",
+        "#..T....T..#",
+        "#..........#",
+        "#..........#",
+        "#..........#",
+        "#..........#",
+        "#..T....T..#",
+        "#..........#",
+        "#..........#",
+        "#..........#",
+        "############",
+      ],
+      bricks: [{x:3,y:3},{x:8,y:3},{x:3,y:8},{x:8,y:8}],
+      magnets: [],
+      crushers: [],
+      cursor:{x:6,y:6},
+    },
+    // Level 2: Magnets basics
+    {
+      name:"Magnet lane",
+      moveCap:40,
+      grid: [
+        "############",
+        "#..........#",
+        "#..T....T..#",
+        "#..........#",
+        "#..........#",
+        "#....>.....#",
+        "#....>.....#",
+        "#..........#",
+        "#..T....T..#",
+        "#..........#",
+        "#..........#",
+        "############",
+      ],
+      bricks: [{x:4,y:4},{x:7,y:7}],
+      magnets: [
+        {x:5,y:5,dir:1},{x:5,y:6,dir:1}
+      ],
+      crushers: [],
+      cursor:{x:2,y:2},
+    },
+    // Level 3: Pits
+    {
+      name:"Mind the gaps",
+      moveCap:45,
+      grid: [
+        "############",
+        "#..........#",
+        "#..T....T..#",
+        "#..ooo.....#",
+        "#..o.o.....#",
+        "#..ooo..>..#",
+        "#.......>..#",
+        "#..........#",
+        "#..T....T..#",
+        "#..........#",
+        "#..........#",
+        "############",
+      ],
+      bricks: [{x:4,y:2},{x:8,y:9}],
+      magnets: [{x:9,y:5,dir:1},{x:9,y:6,dir:1}],
+      crushers: [],
+      cursor:{x:2,y:9},
+    },
+    // Level 4: Crushers timing
+    {
+      name:"Crush timing",
+      moveCap:50,
+      grid: [
+        "############",
+        "#..........#",
+        "#..T....T..#",
+        "#..........#",
+        "#....^.....#",
+        "#..........#",
+        "#....^.....#",
+        "#..........#",
+        "#..T....T..#",
+        "#..........#",
+        "#..........#",
+        "############",
+      ],
+      bricks: [{x:3,y:5},{x:8,y:5}],
+      magnets: [],
+      crushers: [
+        {x:5,y:4,period:80,phase:0,downTicks:16},
+        {x:5,y:6,period:80,phase:40,downTicks:16},
+      ],
+      cursor:{x:2,y:2},
+    },
+    // Level 5: Combined challenge
+    {
+      name:"Heavy logic",
+      moveCap:60,
+      grid: [
+        "############",
+        "#....>.....#",
+        "#..T....T..#",
+        "#..........#",
+        "#..ooo..^..#",
+        "#..o.o..^..#",
+        "#..ooo..^..#",
+        "#..........#",
+        "#..T....T..#",
+        "#....<.....#",
+        "#..........#",
+        "############",
+      ],
+      bricks: [{x:4,y:2},{x:8,y:2},{x:4,y:9},{x:8,y:9}],
+      magnets: [
+        {x:5,y:1,dir:1},{x:5,y:9,dir:3}
+      ],
+      crushers: [
+        {x:8,y:4,period:90,phase:0,downTicks:18},
+        {x:8,y:5,period:90,phase:45,downTicks:18},
+        {x:8,y:6,period:90,phase:22,downTicks:18},
+      ],
+      cursor:{x:2,y:6},
+    },
+  ];
+
+  // Parse textual grid to tile map
+  function parseGrid(lines){
+    const H = lines.length; const W = lines[0].length;
+    const grid = Array.from({length:H}, ()=>Array(W).fill(T.EMPTY));
+    for(let y=0;y<H;y++){
+      for(let x=0;x<W;x++){
+        const c = lines[y][x];
+        switch(c){
+          case '#': grid[y][x]=T.WALL; break;
+          case 'T': grid[y][x]=T.TARGET; break;
+          case 'o': grid[y][x]=T.PIT; break;
+          case '>': grid[y][x]=T.MAGNET; break; // magnet heads drawn from magnets[]
+          case '<': grid[y][x]=T.MAGNET; break;
+          case '^': grid[y][x]=T.CRUSHER; break; // base position above crush lane
+          case '.': grid[y][x]=T.EMPTY; break;
+          default: grid[y][x]=T.EMPTY; break;
+        }
+      }
+    }
+    return {grid,W,H};
+  }
+
+  let state = null;
+  let levelIndex = 0;
+  let tick = 0;
+  let keyHeld = {};
+  let magOn = false;
+  let magCooldown = 0;
+  const MAG_COOLDOWN_MAX = 20;
+
+  function loadLevel(i){
+    levelIndex = Math.max(0, Math.min(LEVELS.length-1, i));
+    const L = LEVELS[levelIndex];
+    const parsed = parseGrid(L.grid);
+    state = {
+      W: parsed.W, H: parsed.H, grid: parsed.grid,
+      bricks: L.bricks.map(b=>({x:b.x,y:b.y,alive:true})),
+      magnets: L.magnets.map(m=>({x:m.x,y:m.y,dir:m.dir})),
+      crushers: L.crushers.map(c=>({...c, t: c.phase||0})),
+      cursor: {x:L.cursor.x, y:L.cursor.y},
+      moves: 0,
+      moveCap: L.moveCap,
+      won: false,
+      lost: false,
+      startTime: performance.now(),
+    };
+    HUD.levelIdx.textContent = levelIndex+1;
+    HUD.levelCount.textContent = LEVELS.length;
+    HUD.moves.textContent = 0;
+    HUD.moveCap.textContent = (state.moveCap??'∞');
+    magOn = false; magCooldown = 0;
+    tick = 0;
+    draw();
+  }
+
+  function inBounds(x,y){ return x>=0 && y>=0 && x<state.W && y<state.H; }
+  function isWall(x,y){ return state.grid[y][x]===T.WALL; }
+  function isPit(x,y){ return state.grid[y][x]===T.PIT; }
+  function isTarget(x,y){ return state.grid[y][x]===T.TARGET; }
+  function brickAt(x,y){ return state.bricks.find(b=>b.alive && b.x===x && b.y===y); }
+  function magnetHeadAt(x,y){ return state.magnets.find(m=>m.x===x && m.y===y); }
+
+  function canStand(x,y){
+    return inBounds(x,y) && state.grid[y][x]!==T.WALL;
+  }
+
+  function push(dir){
+    if(state.won || state.lost) return;
+    const dx = DIRS[dir].x, dy = DIRS[dir].y;
+    const tx = state.cursor.x + dx, ty = state.cursor.y + dy;
+    const b = brickAt(tx,ty);
+    if(!b) return; // need a brick to push
+    const nx = tx + dx, ny = ty + dy;
+    if(!canStand(nx,ny) || brickAt(nx,ny)) return; // blocked immediately
+
+    // slide until blocked
+    let cx = tx, cy = ty;
+    while(true){
+      const sx = cx + dx, sy = cy + dy;
+      if(!canStand(sx,sy)) break;
+      if(brickAt(sx,sy)) break;
+      // magnet head acts as stopper when off? We'll treat heads as solid only when magnets are ON.
+      const mh = magnetHeadAt(sx,sy);
+      if(mh && magOn) break;
+      cx = sx; cy = sy;
+      if(isPit(cx,cy)){
+        b.alive = false;
+        state.lost = true;
+        toast('A brick fell into a pit. Restarting recommended.');
+        break;
+      }
+    }
+    b.x = cx; b.y = cy;
+    state.moves++;
+    HUD.moves.textContent = state.moves;
+    checkWin();
+  }
+
+  function toggleMagnets(){
+    if(magCooldown>0) return;
+    magOn = !magOn;
+    magCooldown = MAG_COOLDOWN_MAX;
+    HUD.magOn.textContent = magOn ? 'ON' : 'OFF';
+    toast(magOn ? 'Magnets engaged' : 'Magnets disengaged', 800);
+  }
+
+  function crusherTick(){
+    for(const c of state.crushers){
+      c.t = (c.t + 1) % c.period;
+      const active = c.t < c.downTicks;
+      // When active, consider the lane cell one below the crusher marker (symbol '^') dangerous.
+      const lx = c.x, ly = c.y+1;
+      if(active){
+        const b = brickAt(lx,ly);
+        if(b){
+          b.alive = false;
+          state.lost = true;
+          toast('A brick was crushed.');
+        }
+      }
+    }
+  }
+
+  function magnetsTick(){
+    if(!magOn) return;
+    // Each magnet pulls bricks one step toward its dir if aligned and path clear.
+    for(const m of state.magnets){
+      const d = DIRS[m.dir];
+      // Pull along line: for any brick aligned on the same row/col and in front of magnet head, move one step toward head if unobstructed.
+      for(const b of state.bricks){
+        if(!b.alive) continue;
+        const aligned = (d.x!==0 ? b.y===m.y : b.x===m.x);
+        if(!aligned) continue;
+        // Check if brick is in front of magnet (opposite direction of pull).
+        const ahead = (d.x===1 && b.x>m.x) || (d.x===-1 && b.x<m.x) || (d.y===1 && b.y>m.y) || (d.y===-1 && b.y<m.y);
+        if(!ahead) continue;
+        // Compute one step toward magnet head
+        const sx = b.x - d.x, sy = b.y - d.y;
+        if(!canStand(sx,sy)) continue;
+        if(brickAt(sx,sy)) continue;
+        b.x = sx; b.y = sy;
+        if(isPit(b.x,b.y)){
+          b.alive = false;
+          state.lost = true;
+          toast('A brick was pulled into a pit.');
+        }
+      }
+    }
+  }
+
+  function checkWin(){
+    if(state.lost) return;
+    // all alive bricks must be on targets, and number of targets must match alive bricks
+    let alive = state.bricks.filter(b=>b.alive);
+    if(alive.length===0) return;
+    let allOnTargets = alive.every(b=>isTarget(b.x,b.y));
+    if(allOnTargets){
+      state.won = true;
+      toast('Level complete!');
+    }
+    if(state.moveCap!=null && state.moves>state.moveCap){
+      state.lost = true;
+      toast('Move limit exceeded.');
+    }
+  }
+
+  // Input
+  window.addEventListener('keydown', (e)=>{
+    keyHeld[e.keyCode||e.which] = true;
+    if(e.keyCode===K.R){ e.preventDefault(); restart(); }
+    if(e.keyCode===K.M){ e.preventDefault(); toggleMagnets(); }
+    if(e.keyCode===K.Space){ e.preventDefault(); tryPush(); }
+    const dir = keyToDir(e.keyCode);
+    if(dir!=null){ e.preventDefault(); moveCursor(dir); }
+  });
+  window.addEventListener('keyup', (e)=>{ keyHeld[e.keyCode||e.which] = false; });
+
+  function keyToDir(code){
+    switch(code){
+      case K.Up: return 0;
+      case K.Right: return 1;
+      case K.Down: return 2;
+      case K.Left: return 3;
+      case K.W: return 0;
+      case K.D: return 1;
+      case K.S: return 2;
+      case K.A: return 3;
+      default: return null;
+    }
+  }
+
+  function moveCursor(dir){
+    if(state.won || state.lost) return;
+    const d = DIRS[dir];
+    const nx = state.cursor.x + d.x;
+    const ny = state.cursor.y + d.y;
+    if(canStand(nx,ny)){
+      state.cursor.x = nx; state.cursor.y = ny;
+    }
+  }
+
+  function tryPush(){
+    if(state.won || state.lost) return;
+    // push in the last direction pressed; fall back to up
+    const dir = (keyHeld[K.Up]||keyHeld[K.W]) ? 0 :
+                (keyHeld[K.Right]||keyHeld[K.D]) ? 1 :
+                (keyHeld[K.Down]||keyHeld[K.S]) ? 2 :
+                (keyHeld[K.Left]||keyHeld[K.A]) ? 3 : null;
+    if(dir==null) return;
+    // require adjacent brick
+    const tx = state.cursor.x + DIRS[dir].x;
+    const ty = state.cursor.y + DIRS[dir].y;
+    if(!brickAt(tx,ty)) return;
+    push(dir);
+  }
+
+  function restart(){
+    loadLevel(levelIndex);
+  }
+
+  // Rendering
+  function draw(){
+    const Wpx = state.W*TILE, Hpx = state.H*TILE;
+    canvas.width = Wpx; canvas.height = Hpx;
+    // grid bg
+    ctx.fillStyle = COLORS.grid;
+    ctx.fillRect(0,0,Wpx,Hpx);
+    // tiles
+    for(let y=0;y<state.H;y++){
+      for(let x=0;x<state.W;x++){
+        const t = state.grid[y][x];
+        const px = x*TILE, py = y*TILE;
+        if(t===T.WALL){
+          ctx.fillStyle = COLORS.wall;
+          ctx.fillRect(px,py,TILE,TILE);
+        } else {
+          // subtle grid
+          ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+          ctx.strokeRect(px+0.5,py+0.5,TILE-1,TILE-1);
+          if(t===T.TARGET){
+            ctx.fillStyle = COLORS.target;
+            roundedRect(px+6,py+6,TILE-12,TILE-12,6,true,false);
+          } else if(t===T.PIT){
+            ctx.fillStyle = COLORS.pit;
+            ctx.fillRect(px+4,py+4,TILE-8,TILE-8);
+          }
+        }
+      }
+    }
+    // magnet heads
+    for(const m of state.magnets){
+      const px = m.x*TILE, py = m.y*TILE;
+      ctx.fillStyle = COLORS.magnet;
+      ctx.fillRect(px+6,py+6,TILE-12,TILE-12);
+      // arrow
+      ctx.fillStyle = '#16274a';
+      const d = DIRS[m.dir];
+      ctx.beginPath();
+      ctx.moveTo(px+TILE/2, py+TILE/2);
+      ctx.lineTo(px+TILE/2 + d.x*10, py+TILE/2 + d.y*10);
+      ctx.lineWidth = 4; ctx.strokeStyle = '#16274a'; ctx.stroke();
+    }
+    // crushers indicator
+    for(const c of state.crushers){
+      const px = c.x*TILE, py = c.y*TILE;
+      const active = (c.t % c.period) < c.downTicks;
+      ctx.fillStyle = COLORS.crusher;
+      roundedRect(px+4,py+4,TILE-8,TILE-8,4,true,false);
+      // danger zone under
+      ctx.globalAlpha = active ? 0.35 : 0.12;
+      ctx.fillRect(px+4, (py+TILE)+4, TILE-8, TILE-8);
+      ctx.globalAlpha = 1.0;
+    }
+    // bricks
+    for(const b of state.bricks){
+      if(!b.alive) continue;
+      const px = b.x*TILE, py = b.y*TILE;
+      // body
+      const grad = ctx.createLinearGradient(px,py,px,py+TILE);
+      grad.addColorStop(0, COLORS.brickEdge);
+      grad.addColorStop(1, COLORS.brick);
+      ctx.fillStyle = grad;
+      roundedRect(px+3,py+3,TILE-6,TILE-6,6,true,false);
+      // rivets
+      ctx.fillStyle = '#737e8c';
+      for(const rv of [[6,6],[TILE-6,6],[6,TILE-6],[TILE-6,TILE-6]]){
+        ctx.beginPath();
+        ctx.arc(px+rv[0],py+rv[1],3,0,Math.PI*2);
+        ctx.fill();
+      }
+    }
+    // cursor
+    const cx = state.cursor.x*TILE, cy = state.cursor.y*TILE;
+    ctx.strokeStyle = COLORS.cursor;
+    ctx.lineWidth = 2;
+    roundedRect(cx+2,cy+2,TILE-4,TILE-4,6,false,true);
+
+    // HUD time
+    const elapsed = (performance.now() - state.startTime)/1000;
+    HUD.time.textContent = elapsed.toFixed(1);
+    HUD.magOn.textContent = magOn ? 'ON' : 'OFF';
+    HUD.cooldown.textContent = magCooldown>0 ? `(CD ${magCooldown})` : '';
+  }
+
+  function roundedRect(x,y,w,h,r,fill,stroke){
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);
+    ctx.arcTo(x+w, y, x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x, y+h, r);
+    ctx.arcTo(x, y+h, x, y, r);
+    ctx.arcTo(x, y, x+w, y, r);
+    if(fill) ctx.fill();
+    if(stroke) ctx.stroke();
+  }
+
+  function loop(){
+    tick++;
+    if(magCooldown>0) magCooldown--;
+    crusherTick();
+    magnetsTick();
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  document.getElementById('prevBtn').onclick = ()=>loadLevel(levelIndex-1);
+  document.getElementById('nextBtn').onclick = ()=>loadLevel(levelIndex+1);
+  document.getElementById('restartBtn').onclick = ()=>restart();
+
+  loadLevel(0);
+  loop();
+})();
+</script>
+</body>
+</html>
